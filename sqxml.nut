@@ -1,10 +1,19 @@
 // sqxml | XML 1.0 fifth edition and XML 1.1 second edition.
 // All offsets are byte offsets into the current normalized UTF-8 entity.
+if (!("kernel" in sqgi) || !sqgi.kernel.available || sqgi.kernel.backend != "llvm") throw "XML: sqxml requires sqgi with LLVM typed kernels and read-only u8[] support"
+// Resolve adjacent files even when the application uses dofile from elsewhere.
+local sourcePath = getstackinfos(1).src.replace("\\","/")
+local slash = sourcePath.rfind("/")
+local dom = import((slash == null ? "" : sourcePath.slice(0,slash+1)) + "sqxml/dom.nut")
+
 local XML = "http://www.w3.org/XML/1998/namespace"
 local XMLNS = "http://www.w3.org/2000/xmlns/"
+// Indexed by the reason returned by lexer.sqk's validate kernel.
+local characterErrors = [null, "invalid byte sequence", "invalid continuation byte",
+    "invalid third byte", "invalid UTF-8 scalar", "invalid four-byte scalar",
+    "invalid literal character", "restricted character", "NUL in input"]
 local builtins = { amp = "&", lt = "<", gt = ">", apos = "'", quot = "\"" }
 local whitespace = " \t\r\n"
-local unusual = regexp(@"[^\t\n\r -~]")
 local validVersion = regexp(@"1\.[0-9]+")
 local encName = regexp(@"[a-zA-Z][a-zA-Z0-9._\-]*")
 local pubChars = " \r\nabcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-'()+,./:=?;!*#@$_%"
@@ -16,11 +25,10 @@ local function space(c) {
     return c == 32 || c == 9 || c == 10 || c == 13
 }
 
-local function legal(c, v11, literal) {
+local function legalReference(c, v11) {
     if (c <= 0 || c > 0x10ffff || (c >= 0xd800 && c <= 0xdfff) || c == 0xfffe || c == 0xffff)
         return false
-    if (!v11) return c >= 32 || space(c)
-    return !literal || space(c) || (c >= 32 && (c < 127 || c == 133 || c > 159))
+    return v11 || c >= 32 || space(c)
 }
 
 local function utf8(c) {
@@ -87,7 +95,7 @@ local function numeric(ref, v11) {
         value = value * (hex ? 16 : 10) + c
         if (value > 0x10ffff) return null
     }
-    return legal(value, v11, false) ? utf8(value) : null
+    return legalReference(value, v11) ? utf8(value) : null
 }
 
 local function wide(s, start, width, little) {
@@ -105,7 +113,7 @@ local function wide(s, start, width, little) {
             high = cp
             continue
         }
-        if (!legal(cp, true, false)) throw "XML: invalid wide character"
+        if (!legalReference(cp, true)) throw "XML: invalid wide character"
         parts.append(utf8(cp))
         if (parts.len() == 4096) {
             chunks.append(parts.join(""))
@@ -118,6 +126,7 @@ local function wide(s, start, width, little) {
 }
 
 local defaults = {
+    dom = "eager",
     namespaces = true, validate = false, resolve = null, decode = null, baseURI = "", cancellable = null,
     maxDepth = 512, maxAttributes = 4096, maxNodes = 1000000,
     maxBytes = 67108864, maxExpansion = 8388608, maxReferences = 100000,
@@ -138,10 +147,16 @@ local Reader = class {
     expanded = 0
     references = 0
 
+    // Custom grammar rules and limits require the general grammar.
+    compatible = true
     constructor(options) {
         opt = clone defaults
         foreach (key, value in options) {
             if (!(key in opt)) throw "XML: unknown option " + key
+            if (key == "dom") {
+                if (value != "eager" && value != "lazy") throw "XML: expected dom = eager or lazy"
+            } else if (key != "baseURI" && key != "cancellable" && key != "maxBytes" && value != defaults[key])
+                compatible = false
             opt[key] = value
         }
         if (typeof opt.maxBytes != "integer" || opt.maxBytes < 0) throw "XML: invalid maxBytes"
@@ -260,39 +275,14 @@ local Reader = class {
     }
 
     function checkChars(asciiOnly) {
-        if (s.contains("\x00")) fail("NUL in input")
-        local match = unusual.search(s)
-        if (match == null) return
-        // Bounds on the second byte exclude overlongs, surrogates and
-        // scalars beyond U+10FFFF without decoding every ordinary character.
-        local bytes = s, end = n, xml11 = v11, start = p
-        local i = match.begin
-        while (i < end) {
-            local c = bytes[i++]
-            if (c >= 32 && c < 127) continue
-            p = i-1
-            if (c < 128) {
-                if (!legal(c, xml11, true)) fail("invalid literal character")
-                continue
-            }
-            if (asciiOnly || c < 194 || c > 244 || i == end) fail("invalid byte sequence")
-            local b = bytes[i++]
-            if ((b & 192) != 128) fail("invalid continuation byte")
-            if (c < 224) {
-                if (xml11 && c == 194 && b < 160 && b != 133) fail("restricted character")
-                continue
-            }
-            if (i == end || (bytes[i] & 192) != 128) fail("invalid third byte")
-            local d = bytes[i++]
-            if (c < 240) {
-                if ((c == 224 && b < 160) || (c == 237 && b >= 160) || (c == 239 && b == 191 && d >= 190))
-                    fail("invalid UTF-8 scalar")
-            } else {
-                if (i == end || (bytes[i++] & 192) != 128 || (c == 240 && b < 144) || (c == 244 && b >= 144))
-                    fail("invalid four-byte scalar")
+        local i = 0
+        while (i < n) {
+            i = dom.validate(s,i,v11,asciiOnly)
+            if (i < 0) {
+                p = (-i) >> 4
+                fail(characterErrors[(-i) & 15])
             }
         }
-        p = start
     }
 
     function source(bytes, text) {
@@ -342,6 +332,17 @@ local Reader = class {
         if (v11 && (s.contains("\xc2\x85") || s.contains("\xe2\x80\xa8")))
             s = s.replace("\xc2\x85", "\n").replace("\xe2\x80\xa8", "\n")
         n = s.len()
+        // A successful scan already validates every byte of the XML body.
+        // Declaration parsing above is shared with the general grammar.
+        if (!text && compatible && doc.version == "1.0" && (enc == null || enc == "UTF-8") &&
+            n <= 67108864 && p < n) {
+            local root = dom.build(s,p,opt.dom)
+            if (root != null) {
+                doc.root = root
+                doc.children.append(root)
+                return true
+            }
+        }
         checkChars(enc == "US-ASCII" || enc == "ASCII")
         if (text) {
             s = s.slice(p)
@@ -1079,7 +1080,7 @@ local Parser = class extends Grammar {
     }
 
     function parse(bytes) {
-        source(bytes,false)
+        if (source(bytes,false)) return doc
         stack = []
         scope = { xml = XML, [""] = null }
         validating = opt.validate
@@ -1154,7 +1155,7 @@ local function parsePath(path, options = {}) {
     return parseFile(path, options)
 }
 
-local function parse(input, options = {}) {
+local function parseDocument(input, options = {}) {
     if (typeof input == "string") return Parser(options).parse(input)
     // GI wrappers for concrete stream subclasses need not inherit the
     // Squirrel InputStream class. Dispatch on the available GI methods.
@@ -1162,8 +1163,27 @@ local function parse(input, options = {}) {
     return parseStream(input, options)
 }
 
+// Convert in place for array mutations or consumers requiring ordinary arrays.
+local function materialize(doc) {
+    local pending = [doc]
+    while (pending.len()) {
+        local node = pending.pop()
+        if (!("children" in node)) continue
+        local children = node.children
+        if (typeof children == "instance") {
+            local result = array(children.len())
+            foreach (i,child in children) result[i] = child
+            node.children = result
+        }
+        foreach (child in node.children) pending.append(child)
+    }
+    return doc
+}
+
 return {
-    parse = parse,
+    parse = parseDocument,
+    materialize = materialize,
+    isLazy = function(doc) { return typeof doc.root.children == "instance" },
     parseFile = parseFile,
     parsePath = parsePath,
     parseStream = parseStream,

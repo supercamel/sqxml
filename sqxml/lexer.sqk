@@ -1,0 +1,247 @@
+// Each scan borrows a Squirrel string directly. The cursor stores only
+// scalar offsets and grammar state. It never holds on to the input bytes.
+// Token layout: begin (27 bits), exclusive end (27 bits), kind (4 bits).
+// 1 open, 2 empty, 3 close, 4 key, 5/6 literal/escaped value, 7/8 text,
+// 9 finish empty tag across batches, 13/15 value/text with only &amp;.
+function span(start:i64, end:i64, kind:i64):i64 {
+    return start * 2147483648 + end * 16 + kind
+}
+
+function letter(c:i64):bool {
+    return (c>=65 && c<=90) || (c>=97 && c<=122) || c==95
+}
+
+// Error indices in sqxml.nut's characterErrors table. width() returns
+// a positive byte count or the negative reason for an invalid scalar.
+const BAD_LEAD = 1
+const BAD_SECOND = 2
+const BAD_THIRD = 3
+const BAD_SCALAR = 4
+const BAD_FOUR = 5
+const BAD_LITERAL = 6
+const RESTRICTED = 7
+const NUL = 8
+function width(b:u8[], i:i64, n:i64, c:i64):i64 {
+    if (c<194 || c>244 || i+1>=n) { return -BAD_LEAD }
+    local d=b[i+1]
+    if (d<128 || d>191) { return -BAD_SECOND }
+    if (c<224) { return 2 }
+    if (i+2>=n || b[i+2]<128 || b[i+2]>191) { return -BAD_THIRD }
+    if (c<240) {
+        if ((c==224 && d<160) || (c==237 && d>159) || (c==239 && d==191 && b[i+2]>=190)) { return -BAD_SCALAR }
+        return 3
+    }
+    if ((c==240 && d<144) || (c==244 && d>143) || i+3>=n || b[i+3]<128 || b[i+3]>191) { return -BAD_FOUR }
+    return 4
+}
+
+// Validate normalized XML for the general grammar and external sources.
+// The token scanner checks XML 1.0 as it goes. Both paths share width().
+// Stop on a scalar boundary before the VM loop budget. Negative results
+// encode -(offset * 16 + reason), including errors at the first byte.
+export function validate(b:u8[], start:i64, xml11:bool, asciiOnly:bool):i64 {
+    local n=b.len()
+    require(start>=0 && start<=n)
+    local end=start+990000
+    if (end>n) { end=n }
+    local i=start
+    while (i<end) {
+        local c=b[i]
+        if (c<128) {
+            if (c==0) { return -i*16-NUL }
+            if ((c<32 && c!=9 && c!=10 && c!=13) || (xml11 && c==127)) { return -i*16-BAD_LITERAL }
+            i++
+        } else {
+            local size=width(b,i,n,c)
+            if (asciiOnly) { return -i*16-BAD_LEAD }
+            if (size<0) { return -i*16+size }
+            if (xml11 && c==194 && b[i+1]<160 && b[i+1]!=133) { return -i*16-RESTRICTED }
+            i+=size
+        }
+    }
+    return i
+}
+
+function reference(b:u8[], i:i64, n:i64):i64 {
+    if (i+3>=n) { return 0 }
+    local a=b[i+1]
+    local d=b[i+2]
+    if ((a==108 || a==103) && d==116 && b[i+3]==59) { return 4 }
+    if (i+4<n && a==97 && d==109 && b[i+3]==112 && b[i+4]==59) { return 5 }
+    if (i+5<n && b[i+5]==59) {
+        if (a==97 && d==112 && b[i+3]==111 && b[i+4]==115) { return 6 }
+        if (a==113 && d==117 && b[i+3]==111 && b[i+4]==116) { return 6 }
+    }
+    return 0
+}
+
+// Plain ASCII runs have no delimiters, prohibited control bytes or UTF-8
+// lead bytes. Leave '>' for the scalar path to recognize a split "]]>".
+function plain(c:i64):bool {
+    return c>=32 && c<128 && c!=60 && c!=62 && c!=38
+}
+
+const TEXT = 0
+const OPEN_NAME = 1
+const CLOSE_NAME = 2
+const ATTR_NAME = 3
+const AFTER_NAME = 4
+const CLOSE_SPACE = 5
+const BEFORE_EQ = 6
+const BEFORE_VALUE = 7
+const VALUE = 8
+const BETWEEN = 9
+
+class Cursor {
+    pos:i64
+    start:i64
+    mode:i64
+    quote:i64
+    escaped:i64
+    refs:i64
+    attrs:i64
+    nodes:i64
+    colon:i64
+}
+
+// Stop at either the output capacity or the VM's synchronous loop budget.
+// On resumption use absolute offsets into the same borrowed input. A token
+// can span any number of batches without splitting the resulting text node.
+export function scan(b:u8[], inout events:i64[], inout state:Cursor):i64 {
+    local n=b.len()
+    local i=state.pos
+    local limit=events.len()-1
+    require(i>=0 && i<=n && n<=67108864 && limit>0)
+    local end=i+990000
+    if (end>n) { end=n }
+    local mode=state.mode
+    local start=state.start
+    local quote=state.quote
+    local count=0
+    local open=-1
+    local escaped=state.escaped
+    local refs=state.refs
+    local attrs=state.attrs
+    local nodes=state.nodes
+    local colon=state.colon
+    while (i<end && count<limit) {
+        local c=b[i]
+        local step=1
+        local ws=c==32 || c==9 || c==10
+        if (mode==TEXT || mode==VALUE) {
+            if (c==60) {
+                if (mode==VALUE || i+1>=n) { return -1 }
+                if (start<i) {
+                    nodes++
+                    events[count]=span(start,i,7+escaped)
+                    count++
+                }
+                escaped=0
+                attrs=0
+                mode=OPEN_NAME
+                if (b[i+1]==47) { mode=CLOSE_NAME; i++ }
+                i++
+                if (i>=n || !letter(b[i])) { return -1 }
+                start=i
+            } else if (mode==VALUE && c==quote) {
+                events[count]=span(start,i,5+escaped)
+                count++
+                escaped=0
+                mode=AFTER_NAME
+            } else if (c==38) {
+                step=reference(b,i,n)
+                refs++
+                if (step==0 || refs>100000) { return -1 }
+                if (step==5 && escaped!=1) { escaped=8 }
+                else { escaped=1 }
+            } else if (c>=128) {
+                step=width(b,i,n,c)
+                if (step<0) { return -1 }
+            } else if (c<32 && (!ws || mode==VALUE)) { return -1 }
+            else if (mode==TEXT) {
+                if (c==62 && i>=2 && b[i-1]==93 && b[i-2]==93) { return -1 }
+                if (i+8<=n && plain(b[i+1]) && plain(b[i+2]) && plain(b[i+3]) &&
+                    plain(b[i+4]) && plain(b[i+5]) && plain(b[i+6]) && plain(b[i+7])) {
+                    step=8
+                }
+            }
+        } else {
+            if (mode==OPEN_NAME || mode==CLOSE_NAME || mode==ATTR_NAME) {
+                if (c==58) {
+                    // Each side of a QName starts with an ASCII letter or '_'.
+                    // Absolute offsets let the check survive a batch boundary.
+                    if (colon>=start || i+1>=n || !letter(b[i+1])) { return -1 }
+                    colon=i
+                } else if (!(letter(c) || (c>=48 && c<=57) || c==45 || c==46)) {
+                    if (mode==OPEN_NAME) {
+                        nodes++
+                        open=count
+                        events[count]=span(start,i,1)
+                        mode=AFTER_NAME
+                    } else if (mode==CLOSE_NAME) {
+                        events[count]=span(start,i,3)
+                        mode=CLOSE_SPACE
+                    } else {
+                        events[count]=span(start,i,4)
+                        mode=BEFORE_EQ
+                    }
+                    count++
+                }
+            }
+            // Consume the delimiter in the same iteration as the name end.
+            if (mode==AFTER_NAME || mode==BETWEEN || mode==CLOSE_SPACE) {
+                if (ws) {
+                    if (mode==AFTER_NAME) { mode=BETWEEN }
+                } else if (c==62) {
+                    start=i+1
+                    mode=TEXT
+                } else if (c==47 && mode!=CLOSE_SPACE && i+1<n && b[i+1]==62) {
+                    if (open>=0) { events[open]+=1 }
+                    else {
+                        // The corresponding start event has already been consumed.
+                        events[count]=9
+                        count++
+                    }
+                    step=2
+                    start=i+2
+                    mode=TEXT
+                } else if (mode==BETWEEN && letter(c)) {
+                    attrs++
+                    if (attrs>4096) { return -1 }
+                    start=i
+                    mode=ATTR_NAME
+                } else { return -1 }
+            } else if (mode==BEFORE_EQ) {
+                if (c==61) { mode=BEFORE_VALUE }
+                else if (!ws) { return -1 }
+            } else if (mode==BEFORE_VALUE) {
+                if (c==34 || c==39) {
+                    quote=c
+                    start=i+1
+                    mode=VALUE
+                } else if (!ws) { return -1 }
+            }
+        }
+        i+=step
+    }
+    state.pos=i
+    state.colon=colon
+    if (i<n) {
+        state.nodes=nodes
+        state.start=start
+        state.mode=mode
+        state.quote=quote
+        state.escaped=escaped
+        state.refs=refs
+        state.attrs=attrs
+    } else {
+        if (mode!=TEXT) { return -1 }
+        if (start<n) {
+            nodes++
+            events[count]=span(start,n,7+escaped)
+            count++
+        }
+    }
+    if (nodes>1000000) { return -1 }
+    return count
+}

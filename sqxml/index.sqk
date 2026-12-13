@@ -1,0 +1,138 @@
+// Reuse the exact same UTF-8, XML syntax and reference checks as the eager DOM.
+import "lexer.sqk"
+
+// Preorder tape: one span per text node. Elements use a name span, a
+// descriptor, then one key and one value span per attribute. The low 13
+// descriptor bits count attributes, the next 20 count direct children.
+// The high bits will point into a dense array of direct child offsets.
+const CHILD = 8192
+const BASE = 8589934592
+class Build {
+    used:i64
+    depth:i64
+    tag:i64
+    nodes:i64
+    checkNames:i64
+}
+
+function beginAt(t:i64):i64 { return t/2147483648 }
+function endAt(t:i64):i64 { return (t/16)%134217728 }
+
+function sameName(s:u8[], a:i64, b:i64):bool {
+    local i=beginAt(a)
+    local j=beginAt(b)
+    local stop=endAt(a)
+    if (stop-i!=endAt(b)-j) { return false }
+    while (i<stop) {
+        if (s[i]!=s[j]) { return false }
+        i++
+        j++
+    }
+    return true
+}
+
+// Validate structural constraints even for subtrees that are never read.
+// A negative result asks the host to use the regular parser. The work bound
+// leaves room for loop exits and the outer loop under sqgi's per-call limit.
+export function indexBatch(s:u8[], events:i64[], count:i64, inout tape:i64[],
+                           inout stack:i64[], inout state:Build):bool {
+    local depth=state.depth
+    local p=state.used
+    local tag=state.tag
+    local nodes=state.nodes
+    local budget=800000
+    for (local i=0; i<count; i++) {
+        local t=events[i]
+        local k=t%16
+        if (k==3 || k==9) {
+            if (depth==0) { return false }
+            depth--
+            if (k==3) {
+                budget-=endAt(t)-beginAt(t)
+                if (budget<0 || !sameName(s,t,tape[stack[depth]])) { return false }
+            }
+        } else if ((k>=4 && k<=6) || k==13) {
+            if (k==4) {
+                local a=beginAt(t)
+                local size=endAt(t)-a
+                if (size==5 && s[a]==120 && s[a+1]==109 && s[a+2]==108 &&
+                    s[a+3]==110 && s[a+4]==115) { state.checkNames=1 }
+                // Small lists need no hash table. Check wider lists once
+                // in the host's namespace/attribute validation pass instead.
+                if (tape[tag+1]>=16) { state.checkNames=1 }
+                else {
+                    for (local j=tag+2; j<p; j+=2) {
+                        budget-=size+2
+                        if (budget<0 || sameName(s,t,tape[j])) { return false }
+                    }
+                }
+                tape[tag+1]+=1
+            }
+            tape[p]=t
+            p++
+        } else if (depth==0 && k>2) {
+            local end=endAt(t)
+            budget-=end-beginAt(t)
+            if (budget<0) { return false }
+            for (local j=beginAt(t); j<end; j++) {
+                local c=s[j]
+                if (c!=32 && c!=9 && c!=10) { return false }
+            }
+        } else {
+            if (depth>0) { tape[stack[depth-1]+1]+=CHILD }
+            else if (nodes!=0) { return false }
+            nodes++
+            tape[p]=t
+            if (k<=2) {
+                if (depth>=512) { return false }
+                tag=p
+                if (k==1) {
+                    stack[depth]=p
+                    depth++
+                }
+                tape[p+1]=0
+                p+=2
+            } else { p++ }
+        }
+    }
+    state.used=p
+    state.depth=depth
+    state.tag=tag
+    state.nodes=nodes
+    return true
+}
+
+// In preorder, each new parent reserves exactly as many slots as it needs.
+// Discard its stack frame as soon as the last direct child is linked.
+// One iteration per node. The host reserves the final loop exit tick.
+export function link(inout tape:i64[], inout edges:i64[], inout stack:i64[]) {
+    local depth=0
+    local reserved=0
+    local p=0
+    local more=true
+    while (more) {
+        if (depth>0) {
+            local slot=stack[depth-2]
+            edges[slot]=p
+            stack[depth-2]=slot+1
+            if (slot+1==stack[depth-1]) { depth-=2 }
+        }
+        if (tape[p]%16<=2) {
+            local meta=tape[p+1]
+            local count=meta/CHILD
+            if (count>0) {
+                tape[p+1]=meta+reserved*BASE
+                stack[depth]=reserved
+                reserved+=count
+                stack[depth+1]=reserved
+                depth+=2
+            }
+            p+=2+2*(meta%CHILD)
+        } else { p++ }
+        more=depth>0
+    }
+}
+
+export function copyWords(old:i64[], inout dest:i64[], start:i64, stop:i64) {
+    for (local i=start; i<stop; i++) { dest[i]=old[i] }
+}

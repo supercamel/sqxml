@@ -1,7 +1,7 @@
 // Derive the denominator independently from the VM's compiled line instructions.
 // sqgi 0.3.2, Squirrel 3 closure format. Refuse incompatible streams.
 local G = import("GLib")
-local path = "sqxml.nut"
+local path = vargv.len() ? vargv[0] : "sqxml.nut"
 local lines = G.file_get_contents(path).split("\n")
 local code = {}, hit = {}, functions = 0, calls = {}
 enabledebuginfo(true)
@@ -66,7 +66,9 @@ setdebughook(function(event, src, line, fn) {
     if (event == 'l' && src == path) hit[line] <- true
     if (event == 'c' && src == path) calls[line] <- true
 })
-run(module())
+local xml = path == "sqxml.nut" ? module() : dofile("sqxml.nut")
+if (path == "sqxml.nut") run(xml)
+dofile("tests/dom.nut")(xml)
 setdebughook(null)
 local missed = []
 foreach (line,_ in code) if (!(line in hit)) missed.append(line)

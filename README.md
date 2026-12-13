@@ -1,9 +1,11 @@
 # sqxml
 
-A single-file XML parser written in sqgi Squirrel. Copy [sqxml.nut](sqxml.nut) into your project. Only path-based reads import Gio. The parser uses no native XML bindings or LLVM kernels. The tests use sqgi 0.3.2.
+sqxml is an XML parser written in sqgi Squirrel with LLVM typed kernels. It requires sqgi with the LLVM kernel backend and read-only `u8[]` string inputs, tested with sqgi 0.3.2. The Squirrel bytecode JIT is independent. You can run with `SQGI_JIT=0` and still use the LLVM parser.
+
+Copy [sqxml.nut](sqxml.nut) and the [sqxml directory](sqxml/) together. When packaging, include `sqxml/dom.nut`, `sqxml/index.sqk` and `sqxml/lexer.sqk` next to the entry point in the same directory layout. Import the module once to share compiled kernels across parses.
 
 ```squirrel
-local xml = dofile("sqxml.nut")
+local xml = import("sqxml.nut")
 local doc = xml.parse("<book xmlns='urn:books' id='7'>One &amp; <b>two</b></book>")
 
 assert(doc.root.namespaceURI == "urn:books")
@@ -14,7 +16,7 @@ assert(xml.text(doc.root) == "One & two")
 For a path, a `Gio.File` or an open stream, use the same options and document API.
 
 ```squirrel
-local xml = dofile("sqxml.nut")
+local xml = import("sqxml.nut")
 local Gio = import("Gio")
 local GLib = import("GLib")
 
@@ -69,6 +71,36 @@ XML errors throw a string beginning with `XML`. Syntax errors include the curren
 
 `xml.text(node)` iteratively concatenates descendant text and CDATA, omitting comments, processing instructions and unresolved references. Entity expansion can yield adjacent text nodes. Read `children` when boundaries or unresolved entities matter.
 
+### Choosing a DOM
+
+All entry points accept the same `dom` option, including file, path and Gio stream reads. The eager DOM is the default.
+
+| Option | When to choose it |
+| --- | --- |
+| Omitted or `dom = "eager"` | LLVM scanning and immediate construction of the whole tree, useful for edits and full traversal |
+| `dom = "lazy"` | LLVM scanning and indexing, useful for reading a few branches of a large document |
+
+```squirrel
+local xml = import("sqxml.nut")
+local data = "<r><item id='1'/><item id='2'>Tea &amp; coffee</item></r>"
+local doc = xml.parse(data, {dom="lazy"})
+local rows = doc.root.children
+local last = rows[rows.len()-1]
+assert(last.attributes.id == "2" && xml.text(last) == "Tea & coffee")
+xml.materialize(doc)
+assert(doc.root.children[1] == last)
+local eager = xml.parse(data)
+assert(!xml.isLazy(eager))
+```
+
+Lazy parsing checks the whole input before returning. The root is ready immediately. Each requested child is built once with its attributes and metadata, then cached. Direct indexing, `.len()` and `foreach` work on lazy child lists. A live list retains its normalized input and index. `xml.text` reads the entire requested subtree.
+
+`xml.isLazy(doc)` reports whether the root has a lazy child list. It returns false for a leaf root, an eager fallback or a fully materialized document. Before structural edits, array methods or integer membership tests, call `xml.materialize(doc)`. It replaces lazy lists with arrays in place, preserves cached node identity and returns the same document. Reacquire list references afterwards.
+
+The LLVM scanner reads normalized UTF-8 bytes directly. The fast path handles XML 1.0 with ASCII qualified names, namespaces, predefined references and UTF-8 values. Input declarations and newline normalization are shared across both DOMs.
+
+The general XML grammar handles DTDs, XML 1.1, comments, CDATA, numeric references, Unicode names and custom validation or resource options. It uses the same LLVM kernel for character validation and returns an eager tree. `maxBytes`, `baseURI` and `cancellable` work with either DOM. The lazy index can request the general grammar when a batch exceeds the work budget or the 1,048,576-word capacity. Use `xml.isLazy(doc)` to check the returned tree.
+
 ### Validation and external resources
 
 `validate = true` requires a DOCTYPE and checks DTD validity. Non-validating parsing still processes declarations it reads, including entity definitions, attribute defaults and normalization.
@@ -76,7 +108,7 @@ XML errors throw a string beginning with `XML`. Syntax errors include the curren
 Opening a document never enables automatic file or network access for external entities. By default the parser skips the external subset in non-validating mode. Validation of an external subset and use of a declared external parsed entity require a resolver. If a declaration could be in an external subset or parameter entity, non-validating mode can preserve an undeclared reference in element content as an `entityReference` node. Standalone documents and validation reject it.
 
 ```squirrel
-local xml = dofile("sqxml.nut")
+local xml = import("sqxml.nut")
 local document = "<!DOCTYPE note SYSTEM 'note.dtd'><note>&message;</note>"
 local doc = xml.parse(document, {
     baseURI = "notes/input.xml",
@@ -122,12 +154,13 @@ These limits bound particular operations. They are not a total memory budget. A 
 Run from this directory.
 
 ```sh
-sqgi tests/coverage.nut
-sqgicheck --summary sqxml.nut tests/*.nut
+SQGI_JIT=0 sqgi tests/coverage.nut
+SQGI_JIT=0 sqgi tests/coverage.nut sqxml/dom.nut
+sqgicheck --summary sqxml.nut sqxml/*.nut tests/*.nut
 sqgi tests/benchmark.nut 7
 ```
 
-The coverage command runs [the unit suite](tests/unit.nut) with the Squirrel debug hook. It independently enumerates line instructions and function prototypes from a temporary compiled closure using sqgi 0.3.2's binary format. The line metric excludes blank lines and lone closing braces emitted for implicit returns. The command fails on a missed line or function. The W3C suite runs separately and contributes no coverage hits. Line and function coverage do not measure every possible path.
+The coverage commands use the [unit suite](tests/unit.nut) and [DOM tests](tests/dom.nut) with the Squirrel debug hook. They independently enumerate line instructions and function prototypes from temporary compiled closures using sqgi 0.3.2's binary format. The line metric excludes blank lines and lone closing braces emitted for implicit returns. The commands fail on a missed line or function. The W3C suite runs separately and contributes no coverage hits. These metrics cover Squirrel VM code. They do not measure typed kernel instructions or every possible path.
 
 The tests include systematic truncation, byte and scalar boundaries, namespace collisions, entity recursion, malformed markup, resource limits, DTD validity and an exhaustive comparison of short child sequences against a separate regular expression.
 
@@ -145,15 +178,40 @@ echo "9b61db9f5dbffa545f4b8d78422167083a8568c59bd1129f94138f936cf6fc1f  $work/xm
 
 The runner checks 2,240 applicable cases in both modes and compares 424 second canonical outputs byte for byte. It exercises 32 optional error cases separately and skips 313 cases for earlier editions. It honors the suite's namespace flags. The runner corrects the archive's base path for the Edinburgh miscellaneous fixtures.
 
-### Speed
+## Benchmarks against Node.js
 
-The parser slices runs of text, validates UTF-8 directly from bytes, uses a table for ASCII names and copies namespace scope only when a binding changes. DTD child models compile into position automata with numeric transitions.
+On the 3,000-entry catalog, eager sqxml with bytecode JIT enabled took **13.60 ms on x86-64** and **45.24 ms on ARM64**. The corresponding times were 18.07 and 62.96 ms for fast-xml-parser, and 46.91 and 119.47 ms for xmldom. xmldom was fastest on the Unicode text fixture on both machines.
 
-On the development machine with sqgi 0.3.2, median CPU time over seven parses including tree construction was as follows. The baseline was the first implementation that passed the required W3C checks and output comparisons. Timings vary by machine.
+The tables show median milliseconds per document over 15 measured parses after four warmups. Lower is faster. Both machines used the installed sqgi 0.3.2, fast-xml-parser 5.12.1 and @xmldom/xmldom 0.9.12. **Off** and **on** refer to the sqgi bytecode JIT. LLVM typed kernels were enabled throughout.
 
-| Fixture | Input bytes | Baseline | Optimized |
-| --- | ---: | ---: | ---: |
-| 10,000 empty elements | 40,007 | 81.4 ms | 59.1 ms |
-| 5,000 records with attributes and references | 275,007 | 201.9 ms | 150.6 ms |
-| Unicode text | 190,007 | 74.0 ms | 25.3 ms |
-| ASCII text | 720,007 | 21.0 ms | 20.9 ms |
+Use **eager** for comparison with the Node.js libraries when you need the entire tree. **Lazy** validates the input, indexes it and constructs the root during timing. Reading children adds work later. See [read and traversal costs](experiments/lazy/README.md) for that trade-off.
+
+### Intel Core i7-12700 · x86-64 · Node.js 18.19.1 · CPU 14
+
+| Input | Bytes | Eager off | Eager on | Lazy off | Lazy on | fast-xml-parser | xmldom |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10,000 empty elements | 40,007 | 4.935 | 4.953 | 0.174 | 0.170 | 16.524 | 12.907 |
+| 5,000 records | 275,007 | 11.331 | 10.339 | 0.798 | 0.795 | 13.462 | 31.451 |
+| ASCII text | 720,007 | 0.673 | 0.648 | 0.643 | 0.629 | 25.277 | 1.168 |
+| Unicode text | 190,007 | 0.403 | 0.401 | 0.403 | 0.399 | 1.251 | 0.266 |
+| 3,000 catalog entries | 301,719 | 14.260 | 13.600 | 0.954 | 0.951 | 18.069 | 46.910 |
+| 1,500 namespaced entries | 75,049 | 4.172 | 3.916 | 2.263 | 2.507 | 4.749 | 9.733 |
+
+[Raw samples and sqgi executable checksum](experiments/llvm/results/x86_64.txt)
+
+### Orange Pi 5 Pro · ARM64 · Node.js 26.10.0 · CPU 6
+
+| Input | Bytes | Eager off | Eager on | Lazy off | Lazy on | fast-xml-parser | xmldom |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10,000 empty elements | 40,007 | 15.662 | 16.562 | 0.528 | 0.599 | 20.686 | 19.335 |
+| 5,000 records | 275,007 | 35.130 | 35.808 | 2.418 | 2.507 | 48.780 | 83.192 |
+| ASCII text | 720,007 | 2.434 | 2.481 | 2.405 | 2.444 | 32.125 | 5.206 |
+| Unicode text | 190,007 | 1.185 | 1.190 | 1.178 | 1.194 | 3.671 | 0.946 |
+| 3,000 catalog entries | 301,719 | 45.570 | 45.243 | 2.969 | 3.047 | 62.963 | 119.470 |
+| 1,500 namespaced entries | 75,049 | 12.986 | 13.873 | 6.998 | 7.911 | 12.843 | 24.624 |
+
+[Raw samples and sqgi executable checksum](experiments/llvm/results/aarch64.txt)
+
+Each process was pinned to a single logical CPU. Module loading, compilation of the typed kernels, input generation, disk I/O, result checking and explicit disposal were outside the timer. Node.js received decoded strings and sqxml received UTF-8 bytes. fast-xml-parser preserved order, attributes, whitespace and string values with no separate validation pass. Tree representations and validation rules differ. All six inputs produced matching digests of ordered elements, attributes and text. Compare within each machine because the hardware and Node.js versions differ.
+
+To reproduce with the installed sqgi, run `experiments/llvm/run.sh`. Set `CPU` to pin a logical CPU and `SAVE` to keep the raw samples. See [benchmark methods and commands](experiments/llvm/README.md).

@@ -1,0 +1,9 @@
+{
+  "name": "sqxml-llvm-benchmark",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@xmldom/xmldom": "0.9.12",
+    "fast-xml-parser": "5.12.1"
+  }
+}
